@@ -1,6 +1,5 @@
-//! Domain registration watch over RDAP: expiry threshold crossings, registrar and nameserver
-//! changes, missing transfer lock. One keyless request per run.
-use super::osint::{capped, clean, is_public_name, registrable, source};
+//! Domain registration via RDAP: expiry bucket, registrar, lock/hold status, registry nameservers.
+use super::domutil::{clean, domain_for, parse_day, today, valid_name};
 use super::{Context, Scanner};
 use crate::config::Target;
 use crate::finding::{Finding, Severity};
@@ -10,150 +9,210 @@ use serde_json::Value;
 
 pub struct Rdap;
 
-/// Days since 1970-01-01 for a `YYYY-MM-DD...` timestamp.
-pub fn days_from_date(s: &str) -> Option<i64> {
-    let mut it = s.get(..10)?.split('-').map(|p| p.parse::<i64>().ok());
-    let (y, m, d) = (it.next()??, it.next()??, it.next()??);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    Some(era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468)
-}
+const NAME: &str = "rdap";
 
-/// `today` in days since the epoch, so the analysis stays pure. Expiry is reported as a
-/// threshold bucket, never a day count, so it changes at most four times a year.
-pub fn analyze(v: &Value, today: i64) -> Vec<Finding> {
-    let mut out = Vec::new();
-    let list = |x: &Value, f: &dyn Fn(&Value) -> Option<String>| -> Vec<String> {
-        x.as_array().into_iter().flatten().filter_map(f).collect()
-    };
-    let status = list(&v["status"], &|s| {
-        s.as_str().map(|s| clean(&s.to_ascii_lowercase(), 40))
-    });
-    let ns = list(&v["nameservers"], &|n| {
-        n["ldhName"]
-            .as_str()
-            .map(|s| clean(&s.to_ascii_lowercase(), 60))
-    });
-    let registrar = v["entities"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|e| {
-            e["roles"]
-                .as_array()
-                .is_some_and(|r| r.iter().any(|x| x == "registrar"))
-        })
-        .and_then(|e| {
-            e["vcardArray"][1]
-                .as_array()?
-                .iter()
-                .find(|p| p[0] == "fn")
-                .and_then(|p| p[3].as_str())
-        })
-        .unwrap_or("");
-    out.push(
-        Finding::new("registration", Severity::Info, "domain registration")
-            .with("registrar", clean(registrar, 60))
-            .with("nameservers", capped(ns, 8))
-            .with(
-                "dnssec",
-                v["secureDNS"]["delegationSigned"]
-                    .as_bool()
-                    .unwrap_or(false),
-            ),
-    );
-    let locked = status.iter().any(|s| s.contains("transfer prohibited"));
-    if !locked {
-        out.push(
-            Finding::new(
-                "no-transfer-lock",
-                Severity::Low,
-                "domain has no transfer lock",
-            )
-            .with("status", capped(status.clone(), 8)),
-        );
-    }
-    for bad in ["hold", "pending delete", "redemption period"] {
-        if status.iter().any(|s| s.contains(bad)) {
-            out.push(Finding::new(
-                format!("status:{}", bad.replace(' ', "-")),
-                Severity::High,
-                format!("domain status includes {bad}"),
-            ));
-        }
-    }
-    let expiry = v["events"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|e| e["eventAction"] == "expiration")
-        .and_then(|e| days_from_date(e["eventDate"].as_str()?));
-    if let Some(left) = expiry.map(|d| d - today) {
-        let (sev, bucket) = match left {
-            i64::MIN..=0 => (Severity::Critical, "expired"),
-            1..=7 => (Severity::High, "<7d"),
-            8..=30 => (Severity::Medium, "<30d"),
-            31..=90 => (Severity::Low, "<90d"),
-            _ => return out,
-        };
-        out.push(
-            Finding::new(
-                "expiry",
-                sev,
-                format!("domain registration expiry: {bucket}"),
-            )
-            .with("expires_in", bucket),
-        );
-    }
-    out
-}
+/// Statuses that mean the domain is leaving, or has left, the owner's control.
+const BAD_STATUS: &[(&str, Severity)] = &[
+    ("pending delete", Severity::Critical),
+    ("redemption period", Severity::Critical),
+    ("client hold", Severity::High),
+    ("server hold", Severity::High),
+    ("pending transfer", Severity::High),
+    ("auto renew period", Severity::Low),
+];
 
 impl Scanner for Rdap {
     fn name(&self) -> &'static str {
-        "rdap"
+        NAME
     }
     fn description(&self) -> &'static str {
-        "domain registration (RDAP): expiry thresholds, registrar/nameserver change, transfer lock"
+        "domain registration (RDAP): expiry bucket, registrar, transfer lock/hold status, nameservers"
     }
     fn scan(&self, target: &Target, ctx: &Context) -> Result<Vec<Finding>> {
-        let host = target.host().to_ascii_lowercase();
-        if !is_public_name(&host) {
-            return Ok(Vec::new());
+        let Some(domain) = domain_for(ctx, NAME, target) else {
+            return Ok(Vec::new()); // IP or single-label host: nothing is registered
+        };
+        let server = ctx.opt_str(NAME, target, "server", "https://rdap.org");
+        let url = format!("{}/domain/{domain}", server.trim_end_matches('/'));
+        let r = ctx.send(Request::get(&url).header("Accept", "application/rdap+json"));
+        match r.status {
+            200 => {}
+            // rdap.org answers 404 for a TLD without RDAP; a registry answers 404 for an unregistered name.
+            404 => return Ok(vec![no_data(&domain)]),
+            0 => bail!("RDAP request for {domain} failed: {}", clean(&r.error, 120)),
+            s => bail!("RDAP server answered HTTP {s} for {domain}"),
         }
-        let mut domain = ctx.opt_str(self.name(), target, "domain", "");
-        if domain.is_empty() {
-            domain = registrable(&host);
+        let Ok(v) = serde_json::from_slice::<Value>(&r.body) else {
+            bail!("RDAP response for {domain} is not JSON")
+        };
+        if v.get("objectClassName").and_then(Value::as_str) != Some("domain") {
+            bail!("RDAP response for {domain} is not a domain object");
         }
-        let base = ctx.opt_str(self.name(), target, "server", "https://rdap.org");
-        let url = format!("{}/domain/{domain}", base.trim_end_matches('/'));
-        let r = source(
-            ctx,
-            "rdap",
-            Request::get(&url).header("Accept", "application/rdap+json"),
-        )?;
-        if r.status == 404 {
-            // Not registered, or the TLD has no RDAP service: both are worth one stable line.
-            return Ok(vec![Finding::new(
-                "not-found",
-                Severity::Info,
-                format!("no RDAP record for {}", clean(&domain, 80)),
-            )]);
-        }
-        let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();
-        if !r.ok() || v["objectClassName"] != "domain" {
-            bail!("rdap returned HTTP {} without a domain record", r.status);
-        }
-        let today = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64 / 86400)
-            .unwrap_or(0);
-        Ok(analyze(&v, today))
+        Ok(analyze(&domain, &v, today()))
     }
+}
+
+fn no_data(domain: &str) -> Finding {
+    Finding::new(
+        "no-rdap-data",
+        Severity::Info,
+        format!("no RDAP record for {domain} (TLD without RDAP, or not a registered domain)"),
+    )
+    .with("domain", domain)
+}
+
+fn strings(v: Option<&Value>, field: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = v
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|x| match field {
+            Some(f) => x.get(f),
+            None => Some(x),
+        })
+        .filter_map(Value::as_str)
+        .map(|s| clean(&s.to_ascii_lowercase(), 60))
+        .filter(|s| !s.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out.truncate(12);
+    out
+}
+
+fn event_day(v: &Value, action: &str) -> Option<(String, i64)> {
+    let e = v.get("events")?.as_array()?.iter().find(|e| {
+        e.get("eventAction")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case(action))
+    })?;
+    let ts = e.get("eventDate")?.as_str()?;
+    Some((ts.get(..10)?.to_string(), parse_day(ts)?))
+}
+
+fn registrar(v: &Value) -> Option<(String, String)> {
+    let e = v.get("entities")?.as_array()?.iter().find(|e| {
+        e.get("roles")
+            .and_then(Value::as_array)
+            .is_some_and(|r| r.iter().any(|x| x.as_str() == Some("registrar")))
+    })?;
+    let name = e
+        .get("vcardArray")
+        .and_then(|c| c.get(1))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|p| p.get(0).and_then(Value::as_str) == Some("fn"))
+        .and_then(|p| p.get(3))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let id = e
+        .get("publicIds")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find_map(|p| p.get("identifier").and_then(Value::as_str))
+        .unwrap_or("");
+    Some((clean(name, 80), clean(id, 12)))
+}
+
+/// (bucket, severity) for days left; buckets only move at 60/30/14/7/0 days.
+pub fn expiry_bucket(days: i64) -> (&'static str, Severity) {
+    match days {
+        d if d < 0 => ("expired", Severity::Critical),
+        d if d < 7 => ("<7d", Severity::Critical),
+        d if d < 14 => ("<14d", Severity::High),
+        d if d < 30 => ("<30d", Severity::Medium),
+        d if d < 60 => ("<60d", Severity::Low),
+        _ => (">=60d", Severity::Info),
+    }
+}
+
+pub fn analyze(domain: &str, v: &Value, today: i64) -> Vec<Finding> {
+    let mut out = Vec::new();
+
+    out.push(match event_day(v, "expiration") {
+        Some((date, day)) => {
+            let (bucket, sev) = expiry_bucket(day - today);
+            let title = if bucket == "expired" {
+                format!("registration of {domain} has expired")
+            } else {
+                format!("registration of {domain} expires in {bucket}")
+            };
+            Finding::new("expiry", sev, title)
+                .with("bucket", bucket)
+                .with("expires", date)
+        }
+        None => Finding::new(
+            "expiry",
+            Severity::Info,
+            format!("registry publishes no expiry date for {domain}"),
+        )
+        .with("bucket", "unknown"),
+    });
+
+    let (name, iana_id) = registrar(v).unwrap_or_default();
+    let mut f = Finding::new(
+        "registrar",
+        Severity::Info,
+        format!(
+            "{domain} registrar: {}",
+            if name.is_empty() { "unknown" } else { &name }
+        ),
+    )
+    .with("registrar", name)
+    .with("iana_id", iana_id);
+    // A changed registration date means the name was dropped and registered again.
+    if let Some((date, _)) = event_day(v, "registration") {
+        f = f.with("registered", date);
+    }
+    out.push(f);
+
+    let status = strings(v.get("status"), None);
+    for (s, sev) in BAD_STATUS {
+        if status.iter().any(|x| x == s) {
+            out.push(Finding::new(
+                format!("status:{s}"),
+                *sev,
+                format!("{domain} has registry status \"{s}\""),
+            ));
+        }
+    }
+    if !status.iter().any(|s| s.ends_with("transfer prohibited")) {
+        out.push(Finding::new(
+            "no-transfer-lock",
+            Severity::Medium,
+            format!("{domain} has no registrar/registry transfer lock"),
+        ));
+    }
+    out.push(
+        Finding::new(
+            "status",
+            Severity::Info,
+            format!("{domain} registry status"),
+        )
+        .with("status", status),
+    );
+
+    let ns: Vec<String> = strings(v.get("nameservers"), Some("ldhName"))
+        .into_iter()
+        .filter(|n| valid_name(n))
+        .collect();
+    let signed = v
+        .get("secureDNS")
+        .and_then(|s| s.get("delegationSigned"))
+        .and_then(Value::as_bool);
+    let mut f = Finding::new(
+        "nameservers",
+        Severity::Info,
+        format!("{domain} nameservers at the registry"),
+    )
+    .with("nameservers", ns);
+    if let Some(signed) = signed {
+        f = f.with("dnssec_signed", signed);
+    }
+    out.push(f);
+    out
 }
 
 #[cfg(test)]
@@ -161,57 +220,72 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn record(status: &[&str], expires: &str) -> Value {
+    fn sample() -> Value {
         json!({
             "objectClassName": "domain",
-            "status": status,
-            "entities": [{"roles": ["registrar"], "vcardArray": ["vcard", [["version", {}, "text", "4.0"], ["fn", {}, "text", "Example\nRegistrar"]]]}],
-            "events": [{"eventAction": "expiration", "eventDate": expires},
-                       {"eventAction": "last update of RDAP database", "eventDate": "2026-12-06T07:16:30Z"}],
-            "nameservers": [{"ldhName": "NS2.EXAMPLE.NET"}, {"ldhName": "ns1.example.net"}],
-            "secureDNS": {"delegationSigned": true}
+            "status": ["client transfer prohibited", "Client Delete Prohibited"],
+            "entities": [{"roles": ["registrar"],
+                "publicIds": [{"type": "IANA Registrar ID", "identifier": "376"}],
+                "vcardArray": ["vcard", [["version", {}, "text", "4.0"], ["fn", {}, "text", "Example\nRegistrar  Inc"]]]}],
+            "events": [
+                {"eventAction": "registration", "eventDate": "1995-08-14T04:00:00Z"},
+                {"eventAction": "expiration", "eventDate": "2027-08-13T04:00:00Z"},
+                {"eventAction": "last update of RDAP database", "eventDate": "2026-12-06T07:18:45Z"}],
+            "secureDNS": {"delegationSigned": true},
+            "nameservers": [{"ldhName": "NS2.EXAMPLE.NET"}, {"ldhName": "ns1.example.net"}]
         })
     }
 
-    #[test]
-    fn date_math() {
-        assert_eq!(days_from_date("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(days_from_date("2000-03-01"), Some(11017));
-        assert_eq!(days_from_date("2027-08-13T04:00:00Z"), Some(21043));
-        assert_eq!(days_from_date("garbage"), None);
+    fn by_key<'a>(f: &'a [Finding], k: &str) -> &'a Finding {
+        f.iter()
+            .find(|x| x.key == k)
+            .unwrap_or_else(|| panic!("{k} missing"))
     }
 
     #[test]
-    fn healthy_domain_is_one_stable_inventory_line() {
-        let today = days_from_date("2026-12-06").unwrap();
-        let v = record(&["client transfer prohibited"], "2027-08-13T04:00:00Z");
-        let f = analyze(&v, today);
-        assert_eq!(f.len(), 1);
-        assert_eq!(f[0].evidence["registrar"], "Example Registrar");
+    fn healthy_domain_is_inventory_only() {
+        let day = parse_day("2027-08-13").unwrap();
+        let f = analyze("example.com", &sample(), day - 200);
+        assert!(f.iter().all(|x| x.severity == Severity::Info), "{f:?}");
+        assert_eq!(by_key(&f, "expiry").evidence["bucket"], ">=60d");
         assert_eq!(
-            f[0].evidence["nameservers"],
+            by_key(&f, "registrar").evidence["registrar"],
+            "Example Registrar Inc"
+        );
+        assert_eq!(by_key(&f, "registrar").evidence["registered"], "1995-08-14");
+        assert_eq!(
+            by_key(&f, "nameservers").evidence["nameservers"],
             json!(["ns1.example.net", "ns2.example.net"])
         );
-        // The next day, and a refreshed RDAP database timestamp, change nothing.
-        assert_eq!(analyze(&v, today + 1), f);
+        assert_eq!(
+            by_key(&f, "status").evidence["status"],
+            json!(["client delete prohibited", "client transfer prohibited"])
+        );
+        // The volatile "last update of RDAP database" event never reaches evidence.
+        assert!(!serde_json::to_string(&f).unwrap().contains("2026-12-06"));
     }
 
     #[test]
-    fn expiry_thresholds_and_lock() {
-        let today = days_from_date("2026-12-06").unwrap();
-        let sev = |date: &str| {
-            analyze(&record(&["active"], date), today)
-                .into_iter()
-                .find(|f| f.key == "expiry")
-                .map(|f| f.severity)
-        };
-        assert_eq!(sev("2027-02-01"), Some(Severity::Low));
-        assert_eq!(sev("2026-12-20"), Some(Severity::Medium));
-        assert_eq!(sev("2026-12-09"), Some(Severity::High));
-        assert_eq!(sev("2026-12-01"), Some(Severity::Critical));
-        assert_eq!(sev("2028-01-01"), None);
-        let f = analyze(&record(&["active", "client hold"], "2028-01-01"), today);
-        let keys: Vec<&str> = f.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(keys, ["registration", "no-transfer-lock", "status:hold"]);
+    fn identical_within_a_bucket_and_changes_across() {
+        let day = parse_day("2027-08-13").unwrap();
+        let a = analyze("example.com", &sample(), day - 29);
+        let b = analyze("example.com", &sample(), day - 15);
+        assert_eq!(a, b);
+        assert_eq!(by_key(&a, "expiry").severity, Severity::Medium);
+        let c = analyze("example.com", &sample(), day - 3);
+        assert_eq!(by_key(&c, "expiry").severity, Severity::Critical);
+        assert_eq!(expiry_bucket(-1).0, "expired");
+        assert_eq!(expiry_bucket(59).0, "<60d");
+    }
+
+    #[test]
+    fn lost_lock_and_hold_are_flagged() {
+        let mut v = sample();
+        v["status"] = json!(["active", "client hold"]);
+        v["events"] = json!([]);
+        let f = analyze("example.com", &v, 0);
+        assert_eq!(by_key(&f, "no-transfer-lock").severity, Severity::Medium);
+        assert_eq!(by_key(&f, "status:client hold").severity, Severity::High);
+        assert_eq!(by_key(&f, "expiry").evidence["bucket"], "unknown");
     }
 }
