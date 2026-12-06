@@ -7,19 +7,28 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+mod blocklist;
+mod ct;
 mod dns;
 mod dnsq;
+mod domutil;
 mod email;
 mod headers;
+mod lookalike;
+mod rdap;
 mod subdomains;
 mod takeover;
 
 /// Every scanner, in name order. Add one line here per new scanner module.
 pub fn all() -> Vec<Box<dyn Scanner>> {
     let mut v: Vec<Box<dyn Scanner>> = vec![
+        Box::new(headers::Headers),
+        Box::new(blocklist::Blocklist),
+        Box::new(ct::Ct),
+        Box::new(lookalike::Lookalike),
+        Box::new(rdap::Rdap),
         Box::new(dns::Dns),
         Box::new(email::Email),
-        Box::new(headers::Headers),
         Box::new(subdomains::Subdomains),
         Box::new(takeover::Takeover),
     ];
