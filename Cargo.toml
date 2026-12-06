@@ -12,6 +12,9 @@ serde_json = "1"
 sha2 = "0.10"
 toml = "0.8"
 ureq = "2"
+# tls scanner: same rustls/ring build ureq already pulls in (no new crates in Cargo.lock)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 
 [profile.release]
 opt-level = "z"
