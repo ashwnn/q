@@ -1,0 +1,32 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, asset: q-linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, asset: q-linux-aarch64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, asset: q-darwin-aarch64 }
+          - { os: macos-13, target: x86_64-apple-darwin, asset: q-darwin-x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --target ${{ matrix.target }}
+      - run: cp target/${{ matrix.target }}/release/q ${{ matrix.asset }}
+      - run: gh release create "$GITHUB_REF_NAME" --generate-notes 2>/dev/null || true
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: gh release upload "$GITHUB_REF_NAME" ${{ matrix.asset }} --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}

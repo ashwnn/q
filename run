@@ -1,3 +1,8 @@
 #!/usr/bin/env sh
-# One command: scan every target, print only what changed since the last run.
-cd "$(dirname "$0")" && exec python3 -m q "$@"
+# One command: scan every target in q.toml, print only what changed since the last run.
+set -e
+cd "$(dirname "$0")"
+if [ ! -x bin/q ] || { [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1 && [ -n "$(find src Cargo.toml -newer bin/q 2>/dev/null | head -1)" ]; }; then
+  ./install.sh --q-only >&2
+fi
+PATH="$PWD/bin:$PATH" exec bin/q "$@"

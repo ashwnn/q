@@ -1,6 +1,5 @@
-__pycache__/
-*.pyc
+/target/
+/bin/
 /q.toml
 /state/
 /.env
-/bin/
