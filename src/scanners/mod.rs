@@ -8,10 +8,25 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 mod headers;
+mod js;
+mod jscollect;
+mod jsleaks;
+mod jslibs;
+mod jslint;
+mod jssecrets;
+mod thirdparty;
 
 /// Every scanner, in name order. Add one line here per new scanner module.
 pub fn all() -> Vec<Box<dyn Scanner>> {
-    let mut v: Vec<Box<dyn Scanner>> = vec![Box::new(headers::Headers)];
+    let mut v: Vec<Box<dyn Scanner>> = vec![
+        Box::new(headers::Headers),
+        Box::new(js::Js),
+        Box::new(jsleaks::JsLeaks),
+        Box::new(jslibs::JsLibs),
+        Box::new(jslint::JsLint),
+        Box::new(jssecrets::JsSecrets),
+        Box::new(thirdparty::ThirdParty),
+    ];
     v.sort_by_key(|s| s.name());
     v
 }
