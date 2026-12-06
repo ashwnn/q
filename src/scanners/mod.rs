@@ -12,13 +12,18 @@ mod archive;
 mod blocklist;
 mod buckets;
 mod ct;
+mod dns;
+mod dnsq;
 mod domutil;
+mod email;
 mod headers;
 mod leaks;
 mod lookalike;
 mod osint;
 mod page;
 mod rdap;
+mod subdomains;
+mod takeover;
 
 /// Every scanner, in name order. Add one line here per new scanner module.
 pub fn all() -> Vec<Box<dyn Scanner>> {
@@ -33,6 +38,10 @@ pub fn all() -> Vec<Box<dyn Scanner>> {
         Box::new(lookalike::Lookalike),
         Box::new(page::Page),
         Box::new(rdap::Rdap),
+        Box::new(dns::Dns),
+        Box::new(email::Email),
+        Box::new(subdomains::Subdomains),
+        Box::new(takeover::Takeover),
     ];
     v.sort_by_key(|s| s.name());
     v
