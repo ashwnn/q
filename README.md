@@ -20,7 +20,7 @@ $ ./run
 +1 new, ~1 changed, -0 resolved, =40 unchanged
 
 ## New
-- [high] prod dns: dangling CNAME to unclaimed resource `3fa1c09be2d1` {"cname":"old-app.herokuapp.com","name":"beta.example.com"}
+- [high] prod takeover: dangling CNAME to unclaimed resource `3fa1c09be2d1` {"cname":"old-app.herokuapp.com","name":"beta.example.com"}
 
 ## Changed
 - [low] prod headers: server discloses version `9c1e77aa01b4` {"value":["nginx/1.24.0","nginx/1.26.1"]}
@@ -87,7 +87,30 @@ severity = "medium"
 
 ## Scanners
 
-`./run list` prints what is built in. Each area is documented in `docs/scanners/`.
+32 scanners are built in; `./run list` prints them and whether their external tools are installed.
+
+| Area | Scanners | What they watch | Docs |
+|---|---|---|---|
+| DNS and email | `dns`, `email`, `subdomains`, `takeover` | Record inventory, CAA, DNSSEC, zone transfer, wildcard DNS; SPF, DMARC, DKIM, MTA-STS; passive subdomain inventory; dangling CNAME, NS and MX | [dns.md](docs/scanners/dns.md) |
+| Domain and certificates | `rdap`, `ct`, `lookalike`, `blocklist` | Domain expiry, registrar and lock status; new certificates, issuers and names; registered typosquats; domain blocked by filtering resolvers | [domain.md](docs/scanners/domain.md) |
+| JavaScript | `js`, `jssecrets`, `jsleaks`, `jslint`, `jslibs`, `thirdparty` | Bundles and public source maps; secrets (redacted); internal hosts, endpoints and env values; risky sinks in recovered sources; vulnerable library versions; third-party scripts and missing SRI | [js.md](docs/scanners/js.md) |
+| HTTP and TLS | `headers`, `exposure`, `wellknown`, `tls`, `fingerprint`, `cors`, `httpconf`, `ports` | Security headers and cookies; exposed `.git`, `.env`, backups, debug and admin paths; robots, sitemap, security.txt; certificate and protocol health; technology versions; CORS; risky methods and host-header reflection; a short port list | [exposure.md](docs/scanners/exposure.md) |
+| OSINT and change | `page`, `archive`, `api`, `buckets`, `leaks` | Injected scripts, off-site forms and defacement signs; archived URLs still live; OpenAPI and GraphQL surface; public cloud buckets; public code mentioning the domain | [osint.md](docs/scanners/osint.md) |
+| External tools | `nuclei`, `httpx`, `subfinder`, `gitleaks`, `shodan` | Wrappers around tools installed by `./install.sh`; skipped cleanly when a tool is missing | [external.md](docs/scanners/external.md) |
+
+Everything is unauthenticated, bounded and low-noise: no brute forcing, fuzzing or login attempts.
+`ports`, `exposure` and `nuclei` send the most requests; turn any scanner off with `disabled` in `q.toml`.
+
+Optional environment variables, all for higher quotas or extra sources:
+
+| Variable | Used by |
+|---|---|
+| `CERTSPOTTER_API_KEY` | `ct`, `subdomains` (keyless works for one or two domains) |
+| `SHODAN_API_KEY` | `shodan` (keyless InternetDB otherwise) |
+| `Q_GITHUB_TOKEN` | `leaks` (skipped without it) |
+| `URLSCAN_API_KEY` | `archive` (optional urlscan source) |
+
+Scheduling with cron, GitHub Actions or Docker: [docs/scheduling.md](docs/scheduling.md).
 
 ## How it works
 

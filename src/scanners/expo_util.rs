@@ -52,11 +52,6 @@ pub fn origin(url: &str) -> String {
     format!("{scheme}://{auth}")
 }
 
-/// Lower-cased hostname of a URL (no port, userinfo or brackets).
-pub fn host_of(url: &str) -> String {
-    Target::new(url, None).host().to_ascii_lowercase()
-}
-
 /// Path of a URL without query or fragment; "/" when empty.
 pub fn path_of(url: &str) -> String {
     let rest = url.split_once("://").map(|x| x.1).unwrap_or(url);
@@ -149,17 +144,6 @@ pub fn version_after(s: &str, marker: &str) -> Option<String> {
         .next()
         .is_some_and(|c| c.is_ascii_digit())
         .then_some(v)
-}
-
-pub fn urlencode(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
 }
 
 pub fn now() -> i64 {
@@ -312,7 +296,6 @@ mod tests {
         assert_eq!(port_of("http://a.test"), 80);
         assert_eq!(path_of("https://a.test/x/y?z"), "/x/y");
         assert_eq!(path_of("https://a.test"), "/");
-        assert_eq!(host_of("https://A.test:1/"), "a.test");
     }
 
     #[test]
@@ -363,6 +346,5 @@ mod tests {
             version_after("nginx/1.18.0 (Ubuntu)", "nginx/").as_deref(),
             Some("1.18.0")
         );
-        assert_eq!(urlencode("{a b}"), "%7Ba%20b%7D");
     }
 }
