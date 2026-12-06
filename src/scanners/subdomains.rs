@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub struct Subdomains;
 
-const MAX_PAGES: usize = 20;
 // Labels that mark non-production or administrative hosts, the first places an attacker looks.
 const FLAGGED: &[&str] = &[
     "admin", "backup", "beta", "debug", "demo", "dev", "git", "gitlab", "grafana", "internal",
@@ -76,19 +75,6 @@ fn set_findings(c: &Candidates) -> Vec<Finding> {
             "more subdomains known than max_hosts: some are not being checked",
         ));
     }
-    if !c.issuers.is_empty() {
-        out.push(
-            Finding::new(
-                "ct-issuers",
-                Severity::Info,
-                "certificate authorities seen issuing for this domain",
-            )
-            .with(
-                "issuers",
-                c.issuers.iter().take(12).cloned().collect::<Vec<_>>(),
-            ),
-        );
-    }
     out
 }
 
@@ -129,31 +115,6 @@ pub fn in_scope(raw: &str, domain: &str) -> Option<String> {
     (dnsq::valid_host(&n) && (n == domain || n.ends_with(&format!(".{domain}")))).then_some(n)
 }
 
-/// One Cert Spotter page: (dns names, issuer names, id of the last issuance). `None` = not a valid page.
-pub fn parse_certspotter(body: &str) -> Option<(Vec<String>, Vec<String>, Option<String>)> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let (mut names, mut issuers, mut last) = (Vec::new(), Vec::new(), None);
-    for item in v.as_array()? {
-        last = item.get("id").and_then(|i| i.as_str()).map(str::to_string);
-        for n in item
-            .get("dns_names")
-            .and_then(|d| d.as_array())
-            .into_iter()
-            .flatten()
-        {
-            names.extend(n.as_str().map(str::to_string));
-        }
-        if let Some(i) = item
-            .get("issuer")
-            .and_then(|i| i.get("friendly_name"))
-            .and_then(|n| n.as_str())
-        {
-            issuers.push(clean(i, 40));
-        }
-    }
-    Some((names, issuers, last))
-}
-
 /// crt.sh JSON: `name_value` holds newline-separated names.
 pub fn parse_crtsh(body: &str) -> Option<Vec<String>> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
@@ -180,24 +141,12 @@ pub fn select(known: &Known, max: usize) -> Candidates {
     }
 }
 
-fn certspotter(ctx: &Context, domain: &str, known: &mut Known) -> Result<()> {
-    for _ in 0..MAX_PAGES {
-        let url = format!(
-            "https://api.certspotter.com/v1/issuances?domain={domain}&include_subdomains=true&expand=dns_names&expand=issuer&after={}",
-            known.after
-        );
-        let r = ctx.send(Request::get(&url));
-        if r.status != 200 {
-            bail!("certspotter unavailable (HTTP {})", r.status);
-        }
-        let (names, issuers, last) = parse_certspotter(&r.text())
-            .ok_or_else(|| anyhow!("certspotter returned an unexpected body"))?;
-        let Some(last) = last else { break };
+/// Names from the `ct` scanner's Cert Spotter cache, so both scanners cost one fetch per domain.
+fn certspotter(ctx: &Context, target: &Target, domain: &str, known: &mut Known) -> Result<()> {
+    for cert in super::ct::shared(ctx, target, domain)? {
         known
             .names
-            .extend(names.iter().filter_map(|n| in_scope(n, domain)));
-        known.issuers.extend(issuers);
-        known.after = last;
+            .extend(cert.names.iter().filter_map(|n| in_scope(n, domain)));
     }
     Ok(())
 }
@@ -235,7 +184,7 @@ fn discover(ctx: &Context, target: &Target, domain: &str) -> Result<Candidates> 
     // A source that is down fails the scanner: the runner then keeps the previous findings.
     for s in &sources {
         match s.as_str() {
-            "certspotter" => certspotter(ctx, domain, &mut known)?,
+            "certspotter" => certspotter(ctx, target, domain, &mut known)?,
             "crtsh" => crtsh(ctx, domain, &mut known)?,
             other => bail!("unknown source {other:?} (known: certspotter, crtsh)"),
         }
@@ -302,21 +251,19 @@ mod tests {
 
     #[test]
     fn parses_sources_and_scopes_names() {
-        let page = r#"[{"id":"7","dns_names":["*.a.test","API.a.test","evil.test","a.test"],
-            "issuer":{"friendly_name":"Let's Encrypt"}},
-            {"id":"9","dns_names":["dev.a.test","bad name.a.test"],"issuer":{"friendly_name":"Sectigo"}}]"#;
-        let (names, issuers, last) = parse_certspotter(page).unwrap();
-        assert_eq!(last.as_deref(), Some("9"));
-        assert_eq!(issuers, ["Let's Encrypt", "Sectigo"]);
+        let names = [
+            "*.a.test",
+            "API.a.test",
+            "evil.test",
+            "a.test",
+            "dev.a.test",
+            "bad name.a.test",
+        ];
         let scoped: BTreeSet<String> = names.iter().filter_map(|n| in_scope(n, "a.test")).collect();
         assert_eq!(
             scoped.into_iter().collect::<Vec<_>>(),
             ["a.test", "api.a.test", "dev.a.test"]
         );
-        assert_eq!(parse_certspotter("[]").unwrap().2, None);
-        // an error page or quota message is not an empty result
-        assert!(parse_certspotter("API count exceeded").is_none());
-        assert!(parse_certspotter(r#"{"code":"rate_limited"}"#).is_none());
         assert!(in_scope("nota.test", "a.test").is_none());
         let crt = r#"[{"name_value":"*.a.test\nwww.a.test"},{"name_value":"x.a.test"}]"#;
         assert_eq!(parse_crtsh(crt).unwrap().len(), 3);

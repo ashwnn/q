@@ -100,12 +100,12 @@ Passive discovery from certificate transparency, confirmed by DNS.
 |---|---|---|
 | `host:<fqdn>` | info | A discovered subdomain that currently resolves. Evidence: `cname` (first target) or `nets` (address blocks), and `flag` when a label marks a non-production or admin host (`dev`, `staging`, `admin`, `vpn`, ...). A newly appearing subdomain is a new finding. |
 | `internal-ip:<fqdn>` | low | The name publishes a private or loopback address in public DNS. |
-| `ct-issuers` | info | Certificate authorities seen issuing for the domain. A new one is a changed finding. |
 | `truncated` | low | More names are known than `max_hosts`; the rest are not checked. |
 
-- **Source.** Cert Spotter (`api.certspotter.com`, no key needed for light use), polled with a cursor so later
-  runs fetch only new issuances. crt.sh is opt-in because it is slow and often down.
-- **Known set.** Discovered names, issuers and the cursor are kept in `state/subdomains/<domain>.json`.
+- **Source.** Cert Spotter, read through the `ct` scanner's cache (`state/ct/<domain>.json`), so both
+  scanners cost one fetch per domain and share `CERTSPOTTER_API_KEY`. crt.sh is opt-in because it is slow
+  and often down.
+- **Known set.** Discovered names are kept in `state/subdomains/<domain>.json`.
   The set only grows: Cert Spotter returns unexpired certificates only, so a host would otherwise vanish
   when its certificate lapses. Whether a name is reported is decided by DNS each run, not by the source.
   The file is written by the scanner itself, including under `--no-save`.

@@ -1,6 +1,5 @@
 //! q: one command scans, agents read only the diff.
 // Parts of the shared API (http, config, finding helpers) are only used by some scanners.
-#![allow(dead_code)]
 mod config;
 mod diff;
 mod finding;
