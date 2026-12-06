@@ -7,11 +7,22 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+mod dns;
+mod dnsq;
+mod email;
 mod headers;
+mod subdomains;
+mod takeover;
 
 /// Every scanner, in name order. Add one line here per new scanner module.
 pub fn all() -> Vec<Box<dyn Scanner>> {
-    let mut v: Vec<Box<dyn Scanner>> = vec![Box::new(headers::Headers)];
+    let mut v: Vec<Box<dyn Scanner>> = vec![
+        Box::new(dns::Dns),
+        Box::new(email::Email),
+        Box::new(headers::Headers),
+        Box::new(subdomains::Subdomains),
+        Box::new(takeover::Takeover),
+    ];
     v.sort_by_key(|s| s.name());
     v
 }
