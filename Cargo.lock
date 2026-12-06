@@ -342,11 +342,13 @@ name = "q"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "toml",
  "ureq",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
