@@ -25,6 +25,12 @@ mod gitleaks;
 mod headers;
 mod httpconf;
 mod httpx;
+mod js;
+mod jscollect;
+mod jsleaks;
+mod jslibs;
+mod jslint;
+mod jssecrets;
 mod leaks;
 mod lookalike;
 mod nuclei;
@@ -36,6 +42,7 @@ mod shodan;
 mod subdomains;
 mod subfinder;
 mod takeover;
+mod thirdparty;
 mod tls;
 mod wellknown;
 
@@ -56,6 +63,11 @@ pub fn all() -> Vec<Box<dyn Scanner>> {
         Box::new(headers::Headers),
         Box::new(httpconf::HttpConf),
         Box::new(httpx::Httpx),
+        Box::new(js::Js),
+        Box::new(jsleaks::JsLeaks),
+        Box::new(jslibs::JsLibs),
+        Box::new(jslint::JsLint),
+        Box::new(jssecrets::JsSecrets),
         Box::new(leaks::Leaks),
         Box::new(lookalike::Lookalike),
         Box::new(nuclei::Nuclei),
@@ -66,6 +78,7 @@ pub fn all() -> Vec<Box<dyn Scanner>> {
         Box::new(subdomains::Subdomains),
         Box::new(subfinder::Subfinder),
         Box::new(takeover::Takeover),
+        Box::new(thirdparty::ThirdParty),
         Box::new(tls::Tls),
         Box::new(wellknown::WellKnown),
     ];
