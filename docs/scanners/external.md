@@ -60,7 +60,7 @@ changes in the same diff, which is how to tell the two cases apart. Templates on
 | `timeout_minutes` | `60` | Hard limit for the whole nuclei run |
 | `templates_dir` | `bin/nuclei-templates` | Use another templates checkout |
 
-A full run sent about 9,500 requests to the test target, roughly 5 minutes at the default rate.
+A full run sent about 9,000 requests to the test target, roughly 5 minutes at the default rate.
 
 ## httpx
 
