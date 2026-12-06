@@ -53,14 +53,7 @@ impl Scanner for Ct {
         let Some(domain) = domain_for(ctx, NAME, target) else {
             return Ok(Vec::new());
         };
-        let certs = {
-            let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
-            if !loaded.contains_key(&domain) {
-                let r = load(ctx, target, &domain).map_err(|e| format!("{e:#}"));
-                loaded.insert(domain.clone(), r);
-            }
-            loaded[&domain].clone().map_err(|e| anyhow!(e))?
-        };
+        let certs = shared(ctx, target, &domain)?;
         let caa = if ctx.opt_bool(NAME, target, "caa_check", true) {
             let a = Resolver::for_scanner(ctx, NAME, target).lookup(&domain, CAA)?;
             if a.rcode != NOERROR {
@@ -76,6 +69,16 @@ impl Scanner for Ct {
         };
         Ok(analyze(&domain, &certs, caa.as_ref(), today(), &opts))
     }
+}
+
+/// Unexpired issuances for `domain`, fetched once per process; `subdomains` reads names from here too.
+pub fn shared(ctx: &Context, target: &Target, domain: &str) -> Result<Vec<Cert>> {
+    let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    if !loaded.contains_key(domain) {
+        let r = load(ctx, target, domain).map_err(|e| format!("{e:#}"));
+        loaded.insert(domain.to_string(), r);
+    }
+    loaded[domain].clone().map_err(|e| anyhow!(e))
 }
 
 fn load(ctx: &Context, target: &Target, domain: &str) -> Result<Vec<Cert>> {
