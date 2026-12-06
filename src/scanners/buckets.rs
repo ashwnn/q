@@ -1,331 +1,369 @@
-//! Cloud storage buckets referenced by the page: public listing and dangling (deleted) buckets.
-//! Only buckets the site itself references are checked; names are never guessed.
-use super::expo_util as u;
+//! Cloud storage buckets named after the target or referenced by its home page: does the bucket
+//! exist, and does it allow anonymous listing? One GET per candidate with `max-keys=0`, so no
+//! object names are ever read. The candidate set is small and fixed; this is not a brute force.
+use super::osint::{capped, clean, is_public_name, registrable, source};
 use super::{Context, Scanner};
 use crate::config::Target;
 use crate::finding::{Finding, Severity};
 use crate::http::{Request, Response};
-use anyhow::Result;
-use std::collections::BTreeSet;
+use anyhow::{bail, Result};
+use std::collections::BTreeMap;
 
 pub struct Buckets;
 
-const NAME: &str = "buckets";
+const SUFFIXES: &[&str] = &[
+    "assets", "static", "media", "uploads", "files", "backup", "backups", "data", "dev", "staging",
+    "prod",
+];
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Bucket {
-    provider: &'static str,
-    name: String,
-    /// URL that lists the bucket when listing is public.
-    list_url: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Provider {
+    S3,
+    Gcs,
 }
 
-fn is_name(s: &str) -> bool {
+impl Provider {
+    fn label(self) -> &'static str {
+        match self {
+            Provider::S3 => "s3",
+            Provider::Gcs => "gcs",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Access {
+    Missing,
+    Private,
+    Listable,
+    /// S3 answered "wrong region"; retry on the named regional endpoint.
+    Region(String),
+}
+
+fn valid_name(s: &str) -> bool {
     (3..=63).contains(&s.len())
         && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || ".-_".contains(c))
-        && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
+        && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.ends_with(|c: char| c.is_ascii_alphanumeric())
 }
 
-fn name_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || ".-_".contains(c)
+/// Bounded candidate names derived from the host: the domain, its label, and label-suffix pairs.
+pub fn candidates(host: &str, suffixes: &[String], extra: &[String]) -> Vec<String> {
+    let domain = registrable(host);
+    let label = domain.split('.').next().unwrap_or("").to_string();
+    let mut v = vec![domain.clone(), domain.replace('.', "-"), label.clone()];
+    if host != domain && host.strip_prefix("www.") != Some(domain.as_str()) {
+        v.push(host.to_string());
+        v.push(host.replace('.', "-"));
+    }
+    v.extend(suffixes.iter().map(|s| format!("{label}-{s}")));
+    v.extend(extra.iter().map(|s| s.to_ascii_lowercase()));
+    v.retain(|s| valid_name(s));
+    v.sort();
+    v.dedup();
+    v
 }
 
-/// Run of name characters ending right before byte `i`.
-fn left(s: &str, i: usize) -> &str {
-    let start = s[..i].rfind(|c: char| !name_char(c)).map_or(0, |p| p + 1);
-    &s[start..i]
-}
-
-/// Run of name characters starting at byte `i`.
-fn right(s: &str, i: usize) -> &str {
-    let end = s[i..]
-        .find(|c: char| !name_char(c))
-        .map_or(s.len(), |p| i + p);
-    &s[i..end]
-}
-
-/// Bucket references in page text. Sorted and de-duplicated.
-fn extract(text: &str) -> BTreeSet<Bucket> {
-    let low = text.to_ascii_lowercase().replace("\\/", "/");
-    let mut out = BTreeSet::new();
-    let mut add = |provider: &'static str, name: &str, list_url: String| {
-        let name = name.trim_matches('.');
-        if is_name_with_slash(name) {
-            out.insert(Bucket {
-                provider,
-                name: name.to_string(),
-                list_url,
-            });
-        }
+/// Buckets referenced in page HTML: `<b>.s3[.region].amazonaws.com`, `s3.amazonaws.com/<b>`,
+/// `storage.googleapis.com/<b>`, `<b>.storage.googleapis.com`.
+pub fn referenced(html: &str) -> Vec<(Provider, String)> {
+    let mut out = Vec::new();
+    let name_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '.';
+    let before = |i: usize| -> String {
+        let s: String = html[..i]
+            .chars()
+            .rev()
+            .take_while(|c| name_char(*c))
+            .collect();
+        s.chars().rev().collect::<String>().to_ascii_lowercase()
     };
-    for (i, _) in low.match_indices(".amazonaws.com") {
-        // <bucket>.s3[.-<region>].amazonaws.com  or  s3[.-<region>].amazonaws.com/<bucket>
-        let host = left(&low, i);
+    let after = |i: usize| -> String {
+        html[i..]
+            .chars()
+            .take_while(|c| name_char(*c))
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    for (i, _) in html.match_indices(".amazonaws.com") {
+        let host = before(i); // e.g. "bucket.s3.eu-west-1" or "s3" or "bucket.s3"
         let labels: Vec<&str> = host.split('.').collect();
-        let Some(s3) = labels
+        if let Some(p) = labels
             .iter()
             .position(|l| *l == "s3" || l.starts_with("s3-"))
-        else {
-            continue;
-        };
-        let after = &low[i + ".amazonaws.com".len()..];
-        if s3 > 0 {
-            let name = labels[..s3].join(".");
-            add(
-                "s3",
-                &name,
-                format!("https://{host}.amazonaws.com/?max-keys=1"),
-            );
-        } else if let Some(rest) = after.strip_prefix('/') {
-            let name = right(rest, 0);
-            add(
-                "s3",
-                name,
-                format!("https://{host}.amazonaws.com/{name}/?max-keys=1"),
-            );
-        }
-    }
-    for (i, m) in low.match_indices("storage.googleapis.com") {
-        let before = left(&low, i);
-        let after = &low[i + m.len()..];
-        if before == "firebase" {
-            if let Some(rest) = after.strip_prefix("/v0/b/") {
-                let name = right(rest, 0);
-                add(
-                    "firebase",
-                    name,
-                    format!("https://firebasestorage.googleapis.com/v0/b/{name}/o?maxResults=1"),
-                );
+        {
+            if p > 0 {
+                out.push((Provider::S3, labels[..p].join(".")));
+            } else if let Some(rest) = html[i + 14..].strip_prefix('/') {
+                let off = html.len() - rest.len();
+                out.push((Provider::S3, after(off)));
             }
-        } else if let Some(name) = before.strip_suffix('.') {
-            add(
-                "gcs",
-                name,
-                format!("https://storage.googleapis.com/{name}?max-keys=1"),
-            );
-        } else if let Some(rest) = after.strip_prefix('/') {
-            let name = right(rest, 0);
-            add(
-                "gcs",
-                name,
-                format!("https://storage.googleapis.com/{name}?max-keys=1"),
-            );
         }
     }
-    for (i, m) in low.match_indices(".blob.core.windows.net/") {
-        let account = left(&low, i);
-        let container = right(&low, i + m.len());
-        if is_name(account) && is_name(container) && !container.contains('.') {
-            let url = format!("https://{account}.blob.core.windows.net/{container}?restype=container&comp=list&maxresults=1");
-            add("azure", &format!("{account}/{container}"), url);
+    for (i, m) in html.match_indices("storage.googleapis.com") {
+        let sub = before(i);
+        if let Some(b) = sub.strip_suffix('.') {
+            out.push((Provider::Gcs, b.to_string()));
+        } else if let Some(rest) = html[i + m.len()..].strip_prefix('/') {
+            out.push((Provider::Gcs, after(html.len() - rest.len())));
         }
     }
-    for (i, _) in low.match_indices(".digitaloceanspaces.com") {
-        let host = left(&low, i);
-        let labels: Vec<&str> = host.split('.').filter(|l| *l != "cdn").collect();
-        if labels.len() >= 2 {
-            let (name, region) = (
-                labels[..labels.len() - 1].join("."),
-                labels[labels.len() - 1],
-            );
-            add(
-                "spaces",
-                &name,
-                format!("https://{name}.{region}.digitaloceanspaces.com/?max-keys=1"),
-            );
-        }
-    }
+    out.retain(|(_, n)| valid_name(n));
+    out.sort();
+    out.dedup();
     out
 }
 
-fn is_name_with_slash(s: &str) -> bool {
-    s.split('/').all(is_name)
-}
-
-/// Pure verdict for one bucket's listing response.
-fn analyze(b: &Bucket, r: &Response) -> Vec<Finding> {
+/// Interpret a bucket-root response. `Err` when the provider answer is not one we understand.
+pub fn classify(r: &Response) -> Result<Access> {
     let body = r.text();
-    let key = |kind: &str| format!("{kind}:{}:{}", b.provider, b.name);
-    let mut out = vec![Finding::new(
-        key("ref"),
-        Severity::Info,
-        format!("page references {} bucket", b.provider),
+    Ok(match r.status {
+        200 if body.contains("<ListBucketResult") => Access::Listable,
+        200 | 401 | 403 => Access::Private,
+        404 => Access::Missing,
+        400 if body.contains("InvalidBucketName") => Access::Missing,
+        301 | 307 | 400 => match r.header("x-amz-bucket-region") {
+            Some(region)
+                if region
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-') =>
+            {
+                Access::Region(region.to_string())
+            }
+            _ => bail!("unexpected bucket response HTTP {}", r.status),
+        },
+        s => bail!("unexpected bucket response HTTP {s}"),
+    })
+}
+
+fn check(ctx: &Context, p: Provider, name: &str) -> Result<Access> {
+    let get = |url: String| {
+        source(
+            ctx,
+            p.label(),
+            Request::get(&url).no_redirects().max_bytes(4096),
+        )
+    };
+    match p {
+        Provider::Gcs => classify(&get(format!(
+            "https://storage.googleapis.com/{name}?max-keys=0"
+        ))?),
+        Provider::S3 => {
+            match classify(&get(format!("https://s3.amazonaws.com/{name}?max-keys=0"))?)? {
+                Access::Region(region) => {
+                    match classify(&get(format!(
+                        "https://s3.{region}.amazonaws.com/{name}?max-keys=0"
+                    ))?)? {
+                        Access::Region(_) => bail!("s3 region redirect loop"),
+                        a => Ok(a),
+                    }
+                }
+                a => Ok(a),
+            }
+        }
+    }
+}
+
+/// `from_page` = the target's own HTML references the bucket, so ownership is likely.
+pub fn finding(p: Provider, name: &str, access: &Access, from_page: bool) -> Option<Finding> {
+    let (sev, what) = match (access, from_page) {
+        (Access::Listable, true) => (Severity::High, "allows public listing"),
+        (Access::Listable, false) => (
+            Severity::Medium,
+            "allows public listing (confirm it is yours)",
+        ),
+        (Access::Private, _) => (Severity::Info, "exists, listing denied"),
+        _ => return None,
+    };
+    let name = clean(name, 63);
+    Some(
+        Finding::new(
+            format!("{}:{name}", p.label()),
+            sev,
+            format!("{} bucket {name} {what}", p.label()),
+        )
+        .with(
+            "access",
+            if *access == Access::Listable {
+                "listable"
+            } else {
+                "private"
+            },
+        )
+        .with("source", if from_page { "page" } else { "name" }),
     )
-    .with("bucket", b.name.as_str())];
-    if !is_name_with_slash(&b.name) || r.status == 0 {
-        return out;
+}
+
+/// Listable buckets and page-referenced buckets get their own finding; guessed names that merely
+/// exist share one sorted list per provider, because a common word exists under many names.
+pub fn report(checked: &[(Provider, String, Access, bool)]) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let mut exists: BTreeMap<Provider, Vec<String>> = BTreeMap::new();
+    for (p, name, access, from_page) in checked {
+        if *access == Access::Private && !from_page {
+            exists.entry(*p).or_default().push(name.clone());
+        } else {
+            out.extend(finding(*p, name, access, *from_page));
+        }
     }
-    let listing = r.status == 200
-        && match b.provider {
-            "azure" => body.contains("<EnumerationResults"),
-            "firebase" => body.contains("\"items\"") || body.contains("\"prefixes\""),
-            _ => body.contains("<ListBucketResult"),
-        };
-    if listing {
+    for (p, names) in exists {
         out.push(
             Finding::new(
-                key("listing"),
-                Severity::High,
-                format!("{} bucket is publicly listable", b.provider),
+                format!("exists:{}", p.label()),
+                Severity::Info,
+                format!("{} buckets named after the target exist, listing denied (ownership unverified)", p.label()),
             )
-            .with("bucket", b.name.as_str()),
-        );
-    }
-    let gone = r.status == 404
-        && match b.provider {
-            "azure" | "firebase" => false,
-            _ => body.contains("<Code>NoSuchBucket</Code>"),
-        };
-    if gone {
-        out.push(
-            Finding::new(
-                key("dangling"),
-                Severity::High,
-                format!(
-                    "referenced {} bucket does not exist (takeover risk)",
-                    b.provider
-                ),
-            )
-            .with("bucket", b.name.as_str()),
+            .with("names", capped(names, 15)),
         );
     }
     out
-}
-
-/// Same-origin script URLs of the page, sorted.
-fn scripts(html: &str, origin: &str) -> Vec<String> {
-    let mut out = BTreeSet::new();
-    for part in html.split("<script").skip(1) {
-        let tag = part.split('>').next().unwrap_or("");
-        let Some(src) = u::between(tag, "src=\"", "\"") else {
-            continue;
-        };
-        let url = if src.starts_with("//") {
-            continue;
-        } else if src.starts_with('/') {
-            format!("{origin}{src}")
-        } else if src.starts_with(&format!("{origin}/")) {
-            src.to_string()
-        } else {
-            continue;
-        };
-        if url.len() < 300 && url.chars().all(|c| c.is_ascii_graphic()) {
-            out.insert(url);
-        }
-    }
-    out.into_iter().collect()
 }
 
 impl Scanner for Buckets {
     fn name(&self) -> &'static str {
-        NAME
+        "buckets"
     }
     fn description(&self) -> &'static str {
-        "cloud buckets referenced by the page (S3, GCS, Azure, Firebase, Spaces): public listing, dangling bucket"
+        "S3/GCS buckets named after the target or referenced by its page: existence and public listing"
     }
     fn scan(&self, target: &Target, ctx: &Context) -> Result<Vec<Finding>> {
-        let root = u::root(target, ctx)?;
-        let origin = u::origin(&target.url);
-        let html = root.text();
-        let mut found = extract(&html);
-        let max_scripts = ctx.opt_int(NAME, target, "max_scripts", 4).max(0) as usize;
-        for url in scripts(&html, &origin).into_iter().take(max_scripts) {
-            let r = u::send(ctx, Request::get(&url).max_bytes(2_000_000));
-            if r.status == 200 {
-                found.extend(extract(&r.text()));
+        let n = self.name();
+        let host = target.host().to_ascii_lowercase();
+        // name -> referenced by the page?
+        let mut todo: BTreeMap<(Provider, String), bool> = BTreeMap::new();
+        if is_public_name(&host) && ctx.opt_bool(n, target, "guess", true) {
+            let mut suffixes = ctx.opt_list(n, target, "suffixes");
+            if suffixes.is_empty() {
+                suffixes = SUFFIXES.iter().map(|s| s.to_string()).collect();
+            }
+            suffixes.truncate(30);
+            for name in candidates(&host, &suffixes, &ctx.opt_list(n, target, "names")) {
+                for p in [Provider::S3, Provider::Gcs] {
+                    todo.insert((p, name.clone()), false);
+                }
             }
         }
-        let max = ctx.opt_int(NAME, target, "max_buckets", 8).max(0) as usize;
-        let mut out = Vec::new();
-        for b in found.into_iter().take(max) {
-            let r = u::send(
-                ctx,
-                Request::get(&b.list_url).no_redirects().max_bytes(16_384),
-            );
-            out.extend(analyze(&b, &r));
+        let home = ctx.fetch(&target.url);
+        if home.status == 0 {
+            bail!("target unreachable");
         }
-        Ok(out)
+        for key in referenced(&home.text()).into_iter().take(20) {
+            todo.insert(key, true);
+        }
+        let mut checked = Vec::new();
+        for ((p, name), from_page) in &todo {
+            checked.push((*p, name.clone(), check(ctx, *p, name)?, *from_page));
+        }
+        Ok(report(&checked))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use u::resp;
+
+    fn resp(status: u16, body: &str, headers: &[(&str, &str)]) -> Response {
+        Response {
+            status,
+            body: body.as_bytes().to_vec(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
 
     #[test]
-    fn extracts_each_provider_style() {
-        let text = r#"
-            <img src="https://my-assets.s3.amazonaws.com/a.png">
-            <img src="https://My-Assets.s3.amazonaws.com/b.png">
-            "https:\/\/logs.example.s3.eu-west-1.amazonaws.com\/x"
-            url(https://s3.us-east-2.amazonaws.com/path-style/x.css)
-            https://storage.googleapis.com/gcs-one/x  https://gcs-two.storage.googleapis.com/y
-            https://firebasestorage.googleapis.com/v0/b/proj.appspot.com/o/f.png
-            https://acct1.blob.core.windows.net/public/x.js
-            https://media.nyc3.cdn.digitaloceanspaces.com/z
-            https://ec2.amazonaws.com/ https://s3.amazonaws.com/ "#;
-        let got: Vec<(&str, String)> = extract(text)
-            .into_iter()
-            .map(|b| (b.provider, b.name))
-            .collect();
+    fn candidate_set_is_bounded_and_valid() {
+        let sfx: Vec<String> = SUFFIXES.iter().map(|s| s.to_string()).collect();
+        let c = candidates(
+            "www.example.co.uk",
+            &sfx,
+            &["Team-Share".into(), "x".into()],
+        );
+        assert_eq!(c.len(), 3 + SUFFIXES.len() + 1);
+        for want in [
+            "example",
+            "example.co.uk",
+            "example-co-uk",
+            "example-backup",
+            "team-share",
+        ] {
+            assert!(c.iter().any(|x| x == want), "{want} not in {c:?}");
+        }
+        let c = candidates("app.example.com", &[], &[]);
         assert_eq!(
-            got,
+            c,
             [
-                ("azure", "acct1/public".to_string()),
-                ("firebase", "proj.appspot.com".to_string()),
-                ("gcs", "gcs-one".to_string()),
-                ("gcs", "gcs-two".to_string()),
-                ("s3", "logs.example".to_string()),
-                ("s3", "my-assets".to_string()),
-                ("s3", "path-style".to_string()),
-                ("spaces", "media".to_string()),
+                "app-example-com",
+                "app.example.com",
+                "example",
+                "example-com",
+                "example.com"
             ]
         );
-        let b = extract("https://s3.us-east-2.amazonaws.com/path-style/x")
-            .into_iter()
-            .next()
-            .unwrap();
+    }
+
+    #[test]
+    fn extracts_referenced_buckets() {
+        let html = r#"<img src="https://acme-media.s3.eu-west-1.amazonaws.com/a.png">
+            <a href="https://s3.amazonaws.com/acme-legacy/x"> <script src="//Acme-JS.s3.amazonaws.com/a.js">
+            <a href="https://storage.googleapis.com/acme-gcs/o"> https://acme-web.storage.googleapis.com/i
+            https://lambda.us-east-1.amazonaws.com/ https://storage.googleapis.com/"#;
         assert_eq!(
-            b.list_url,
-            "https://s3.us-east-2.amazonaws.com/path-style/?max-keys=1"
+            referenced(html),
+            [
+                (Provider::S3, "acme-js".to_string()),
+                (Provider::S3, "acme-legacy".to_string()),
+                (Provider::S3, "acme-media".to_string()),
+                (Provider::Gcs, "acme-gcs".to_string()),
+                (Provider::Gcs, "acme-web".to_string()),
+            ]
         );
     }
 
     #[test]
-    fn verdicts() {
-        let b = extract("https://my-assets.s3.amazonaws.com/a")
-            .into_iter()
-            .next()
-            .unwrap();
-        let keys =
-            |r: Response| -> Vec<String> { analyze(&b, &r).into_iter().map(|f| f.key).collect() };
+    fn classifies_provider_answers() {
         assert_eq!(
-            keys(resp(403, &[], "<Error><Code>AccessDenied</Code>")),
-            ["ref:s3:my-assets"]
+            classify(&resp(404, "<Code>NoSuchBucket</Code>", &[])).unwrap(),
+            Access::Missing
         );
         assert_eq!(
-            keys(resp(
-                200,
-                &[],
-                "<?xml?><ListBucketResult><Name>my-assets</Name>"
-            )),
-            ["ref:s3:my-assets", "listing:s3:my-assets"]
+            classify(&resp(403, "<Code>AccessDenied</Code>", &[])).unwrap(),
+            Access::Private
         );
         assert_eq!(
-            keys(resp(404, &[], "<Error><Code>NoSuchBucket</Code>")),
-            ["ref:s3:my-assets", "dangling:s3:my-assets"]
+            classify(&resp(200, "<ListBucketResult xmlns=", &[])).unwrap(),
+            Access::Listable
         );
-        assert_eq!(keys(resp(0, &[], "")), ["ref:s3:my-assets"]);
+        assert_eq!(
+            classify(&resp(301, "", &[("x-amz-bucket-region", "us-west-2")])).unwrap(),
+            Access::Region("us-west-2".into())
+        );
+        assert!(classify(&resp(500, "", &[])).is_err());
+        assert!(classify(&resp(301, "", &[])).is_err());
     }
 
     #[test]
-    fn script_urls_are_same_origin_and_sorted() {
-        let html = r#"<script src="/b.js"></script><script src="https://x.test/a.js"></script><script src="https://cdn.other/c.js"></script><script src="//cdn/d.js">"#;
+    fn findings_only_for_existing_buckets() {
+        assert!(finding(Provider::S3, "acme", &Access::Missing, false).is_none());
+        let f = finding(Provider::S3, "acme", &Access::Listable, true).unwrap();
+        assert_eq!((f.key.as_str(), f.severity), ("s3:acme", Severity::High));
+        let f = finding(Provider::Gcs, "acme", &Access::Listable, false).unwrap();
+        assert_eq!(f.severity, Severity::Medium);
+        let checked = [
+            (Provider::S3, "acme-dev".to_string(), Access::Private, false),
+            (Provider::S3, "acme".to_string(), Access::Private, false),
+            (Provider::S3, "acme-cdn".to_string(), Access::Private, true),
+            (Provider::Gcs, "acme".to_string(), Access::Missing, false),
+        ];
+        let f = report(&checked);
+        let keys: Vec<&str> = f.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(keys, ["s3:acme-cdn", "exists:s3"]);
         assert_eq!(
-            scripts(html, "https://x.test"),
-            ["https://x.test/a.js", "https://x.test/b.js"]
+            f[1].evidence["names"],
+            serde_json::json!(["acme", "acme-dev"])
         );
     }
 }

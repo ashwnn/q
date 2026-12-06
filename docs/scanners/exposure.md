@@ -1,6 +1,6 @@
 # HTTP exposure, TLS and fingerprint scanners
 
-Eight scanners, all GET/HEAD/OPTIONS/TRACE or a TCP connect; nothing is exploited, guessed or
+Seven scanners, all GET/HEAD/OPTIONS/TRACE or a TCP connect; nothing is exploited, guessed or
 brute-forced. Options go in `[scanner.<name>]` (or `[targets.options.<name>]`).
 
 Stability rules shared by all of them:
@@ -17,10 +17,13 @@ Stability rules shared by all of them:
 
 ## exposure
 
-Requests a fixed list of about 170 paths (4 at a time, no redirects, 64 KiB cap) and reports a path
+Requests a fixed list of about 150 paths (4 at a time, no redirects, 64 KiB cap) and reports a path
 only when the body proves what it is. Three canary paths are fetched first; a response with the same
 status and word shape as a canary is the site's soft 404 and is ignored. Non-HTML resources are also
 rejected when the response is HTML.
+
+OpenAPI/Swagger documents and GraphQL are covered by the `api` scanner, referenced cloud buckets by
+`buckets`; neither is repeated here.
 
 | Key | Severity | Meaning / proof |
 |---|---|---|
@@ -35,9 +38,6 @@ rejected when the response is HTML.
 | `status:<path>` | low-medium | Apache `server-status`/`server-info`, nginx/php-fpm status, `phpinfo()` (evidence: PHP version) |
 | `actuator:<path>` | info-critical | Spring Boot actuator index, env, heapdump, mappings, configprops, loggers, threaddump, health; Jolokia |
 | `debug:<path>` | low-high | Go pprof/expvar, Symfony profiler, Telescope, Ignition, ELMAH, trace.axd, Rails info, Werkzeug console, Prometheus metrics |
-| `apidocs:<path>` | low | Swagger/OpenAPI documents, Swagger UI / ReDoc, GraphiQL / Playground / Altair |
-| `graphql:<path>` | info | `/graphql` or `/api/graphql` answers `{__typename}` over GET |
-| `graphql-introspection:<path>` | medium | the same endpoint answers a one-field `__schema` query |
 | `admin:<path>` | info-high | WordPress login, phpMyAdmin, Adminer, Tomcat manager (401 realm), Jenkins, Grafana, Solr, Kibana, Elasticsearch API, generic `/admin` login form |
 | `dirlist:<path>` | medium, high for `/.git/` | auto-index page on common directories and on up to 4 asset directories the root page references |
 
@@ -125,20 +125,6 @@ Options: `paths` (extra paths such as `/api/me`, max 8).
 | `error-leak:<id>` | low-medium | stack trace or debug page on the root, a 404 or an odd path: `python-traceback`, `django-debug`, `werkzeug-debugger`, `java-stacktrace`, `spring-whitelabel`, `tomcat-error`, `aspnet-yellow-page`, `aspnet-stacktrace`, `php-error`, `laravel-debug`, `symfony-debug`, `rails-debug`, `node-stacktrace`, `go-panic`, `sql-error`, `express-default` |
 
 Options: `methods` (true), `host_header` (true), `error_pages` (true).
-
-## buckets
-
-Reads the root page and up to `max_scripts` same-origin scripts for S3, GCS, Firebase Storage, Azure
-Blob and DigitalOcean Spaces references, then asks each referenced bucket for a one-item listing.
-Bucket names are never guessed.
-
-| Key | Severity | Meaning |
-|---|---|---|
-| `ref:<provider>:<bucket>` | info | bucket is referenced (inventory) |
-| `listing:<provider>:<bucket>` | high | anonymous listing works |
-| `dangling:<provider>:<bucket>` | high | provider says the bucket does not exist: the name can be claimed |
-
-Options: `max_scripts` (4), `max_buckets` (8).
 
 ## ports
 

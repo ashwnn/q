@@ -7,29 +7,56 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+mod api;
+mod archive;
+mod blocklist;
 mod buckets;
 mod cors;
+mod ct;
+mod dns;
+mod dnsq;
+mod domutil;
+mod email;
 mod expo_util;
 mod exposure;
 mod fingerprint;
 mod headers;
 mod httpconf;
+mod leaks;
+mod lookalike;
+mod osint;
+mod page;
 mod ports;
+mod rdap;
+mod subdomains;
+mod takeover;
 mod tls;
 mod wellknown;
 
 /// Every scanner, in name order. Add one line here per new scanner module.
 pub fn all() -> Vec<Box<dyn Scanner>> {
     let mut v: Vec<Box<dyn Scanner>> = vec![
-        Box::new(exposure::Exposure),
-        Box::new(headers::Headers),
+        Box::new(api::Api),
+        Box::new(archive::Archive),
+        Box::new(blocklist::Blocklist),
         Box::new(buckets::Buckets),
+        Box::new(ct::Ct),
+        Box::new(headers::Headers),
         Box::new(cors::Cors),
+        Box::new(exposure::Exposure),
         Box::new(fingerprint::Fingerprint),
-        Box::new(ports::Ports),
         Box::new(httpconf::HttpConf),
+        Box::new(ports::Ports),
         Box::new(tls::Tls),
         Box::new(wellknown::WellKnown),
+        Box::new(leaks::Leaks),
+        Box::new(lookalike::Lookalike),
+        Box::new(page::Page),
+        Box::new(rdap::Rdap),
+        Box::new(dns::Dns),
+        Box::new(email::Email),
+        Box::new(subdomains::Subdomains),
+        Box::new(takeover::Takeover),
     ];
     v.sort_by_key(|s| s.name());
     v

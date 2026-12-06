@@ -217,22 +217,6 @@ fn json_object(b: &str) -> Option<Hit> {
     (t.starts_with('{') && t.ends_with('}') && t.contains("\":")).then(Hit::default)
 }
 
-fn openapi(b: &str) -> Option<Hit> {
-    let l = b.to_ascii_lowercase();
-    let json = (l.contains("\"swagger\"") || l.contains("\"openapi\"")) && l.contains("\"paths\"");
-    let yaml = line_starts(b, &["openapi:", "swagger:"]) && line_starts(b, &["paths:"]);
-    (json || yaml).then(Hit::default)
-}
-
-fn graphql_ui(b: &str) -> Option<Hit> {
-    let l = b.to_ascii_lowercase();
-    (l.contains("graphql")
-        && ["graphiql", "playground", "altair", "sandbox"]
-            .iter()
-            .any(|n| l.contains(n)))
-    .then(Hit::default)
-}
-
 fn prometheus(b: &str) -> Option<Hit> {
     (line_starts(b, &["# help "]) && line_starts(b, &["# type "])).then(Hit::default)
 }
@@ -1031,54 +1015,6 @@ fn probes(host: &str) -> Vec<Probe> {
         false,
     );
 
-    for p in [
-        "/swagger.json",
-        "/swagger/v1/swagger.json",
-        "/v2/api-docs",
-        "/v3/api-docs",
-        "/openapi.json",
-        "/openapi.yaml",
-        "/api-docs",
-        "/api/swagger.json",
-        "/api/openapi.json",
-    ] {
-        add(
-            "apidocs",
-            p,
-            Low,
-            "API specification exposed",
-            Sig::Check(openapi),
-            false,
-        );
-    }
-    for p in [
-        "/swagger-ui.html",
-        "/swagger-ui/",
-        "/swagger/index.html",
-        "/docs",
-        "/redoc",
-        "/api/docs",
-    ] {
-        let sig = Sig::Any(&[
-            "swaggeruibundle",
-            "swagger-ui-bundle",
-            "swagger-ui.css",
-            "redoc.standalone",
-            "<redoc",
-        ]);
-        add("apidocs", p, Low, "API documentation UI exposed", sig, true);
-    }
-    for p in ["/graphiql", "/playground", "/altair"] {
-        add(
-            "apidocs",
-            p,
-            Low,
-            "GraphQL IDE exposed",
-            Sig::Check(graphql_ui),
-            true,
-        );
-    }
-
     add(
         "admin",
         "/wp-login.php",
@@ -1262,38 +1198,12 @@ fn evaluate(p: &Probe, r: &Response, base: &Baseline) -> Option<Finding> {
     Some(f)
 }
 
-/// GraphQL over GET: `typename` proves an endpoint, `schema` proves introspection is on.
-fn graphql(path: &str, typename: &Response, schema: Option<&Response>) -> Vec<Finding> {
-    let json = |r: &Response, needle: &str| {
-        r.status == 200
-            && !u::is_html(r)
-            && r.text().contains("\"data\"")
-            && r.text().contains(needle)
-    };
-    let mut out = Vec::new();
-    if !json(typename, "\"__typename\"") {
-        return out;
-    }
-    out.push(Finding::new(format!("graphql:{path}"), Info, "GraphQL endpoint").with("path", path));
-    if schema.is_some_and(|r| json(r, "\"queryType\"")) {
-        out.push(
-            Finding::new(
-                format!("graphql-introspection:{path}"),
-                Medium,
-                "GraphQL introspection enabled",
-            )
-            .with("path", path),
-        );
-    }
-    out
-}
-
 impl Scanner for Exposure {
     fn name(&self) -> &'static str {
         NAME
     }
     fn description(&self) -> &'static str {
-        "exposed files and paths (.git, .env, backups, configs, debug/actuator, API docs, admin, dir listing), content-verified"
+        "exposed files and paths (.git, .env, backups, configs, debug/actuator, admin, dir listing), content-verified"
     }
     fn scan(&self, target: &Target, ctx: &Context) -> Result<Vec<Finding>> {
         let root = u::root(target, ctx)?;
@@ -1359,22 +1269,6 @@ impl Scanner for Exposure {
                 if !out.iter().any(|x| x.key == f.key) {
                     out.push(f);
                 }
-            }
-        }
-        if groups.is_empty() || groups.iter().any(|g| g == "apidocs") {
-            for path in ["/graphql", "/api/graphql"] {
-                if skip.iter().any(|s| s == path) {
-                    continue;
-                }
-                let q = |query: &str| {
-                    u::get(
-                        ctx,
-                        &format!("{origin}{path}?query={}", u::urlencode(query)),
-                    )
-                };
-                let t = q("{__typename}");
-                let s = (t.status == 200).then(|| q("{__schema{queryType{name}}}"));
-                out.extend(graphql(path, &t, s.as_ref()));
             }
         }
         Ok(out)
@@ -1512,30 +1406,5 @@ mod tests {
     fn asset_dirs_skip_hashed_segments() {
         let html = r#"<script src="/static/js/app.js"></script><link href="/_next/static/a1b2c3d4e5/x.css"><img src="//cdn.test/a/b.png"><img src="/img/logo.png?v=3">"#;
         assert_eq!(asset_dirs(html, 5), vec!["/img/", "/static/js/"]);
-    }
-
-    #[test]
-    fn graphql_detection() {
-        let t = resp(
-            200,
-            &[("content-type", "application/json")],
-            r#"{"data":{"__typename":"Query"}}"#,
-        );
-        let s = resp(
-            200,
-            &[("content-type", "application/json")],
-            r#"{"data":{"__schema":{"queryType":{"name":"Query"}}}}"#,
-        );
-        let keys: Vec<String> = graphql("/graphql", &t, Some(&s))
-            .into_iter()
-            .map(|f| f.key)
-            .collect();
-        assert_eq!(keys, ["graphql:/graphql", "graphql-introspection:/graphql"]);
-        assert!(graphql(
-            "/graphql",
-            &resp(200, &[], "<html>\"data\" \"__typename\""),
-            None
-        )
-        .is_empty());
     }
 }
