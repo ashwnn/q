@@ -7,11 +7,30 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+mod buckets;
+mod cors;
+mod expo_util;
+mod exposure;
+mod fingerprint;
 mod headers;
+mod httpconf;
+mod ports;
+mod tls;
+mod wellknown;
 
 /// Every scanner, in name order. Add one line here per new scanner module.
 pub fn all() -> Vec<Box<dyn Scanner>> {
-    let mut v: Vec<Box<dyn Scanner>> = vec![Box::new(headers::Headers)];
+    let mut v: Vec<Box<dyn Scanner>> = vec![
+        Box::new(exposure::Exposure),
+        Box::new(headers::Headers),
+        Box::new(buckets::Buckets),
+        Box::new(cors::Cors),
+        Box::new(fingerprint::Fingerprint),
+        Box::new(ports::Ports),
+        Box::new(httpconf::HttpConf),
+        Box::new(tls::Tls),
+        Box::new(wellknown::WellKnown),
+    ];
     v.sort_by_key(|s| s.name());
     v
 }
