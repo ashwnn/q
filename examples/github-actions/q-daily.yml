@@ -1,0 +1,47 @@
+# Daily q scan. Copy to .github/workflows/q-daily.yml in a PRIVATE repository that holds your q.toml:
+# the job summary and the cached state list your findings.
+name: q-daily
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: q-daily
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ashwnn/q
+      - uses: actions/checkout@v4
+        with:
+          path: config
+      - run: cp config/q.toml q.toml
+      # A cache entry cannot be overwritten, so every run saves under a new key and restores the latest.
+      - uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: q-state-${{ github.run_id }}
+          restore-keys: q-state-
+      - uses: actions/cache@v4
+        with:
+          path: bin
+          key: q-bin-${{ runner.os }}-${{ hashFiles('scripts/install-tools.sh', 'Cargo.lock', 'src/**') }}
+      - run: Q_PREBUILT=1 ./install.sh
+      - name: scan
+        env:
+          SHODAN_API_KEY: ${{ secrets.SHODAN_API_KEY }}
+        run: |
+          code=0
+          ./run > diff.md || code=$?
+          cat diff.md >> "$GITHUB_STEP_SUMMARY"
+          # 0 = no changes, 10 = changes found; anything else is a real failure
+          if [ "$code" != 0 ] && [ "$code" != 10 ]; then exit "$code"; fi
+      - if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: q-state-${{ github.run_id }}
