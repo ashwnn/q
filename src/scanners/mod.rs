@@ -7,25 +7,80 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+mod api;
+mod archive;
+mod blocklist;
+mod buckets;
+mod cors;
+mod ct;
+mod dns;
+mod dnsq;
+mod domutil;
+mod email;
+mod expo_util;
+mod exposure;
+mod extcmd;
+mod fingerprint;
+mod gitleaks;
 mod headers;
+mod httpconf;
+mod httpx;
 mod js;
 mod jscollect;
 mod jsleaks;
 mod jslibs;
 mod jslint;
 mod jssecrets;
+mod leaks;
+mod lookalike;
+mod nuclei;
+mod osint;
+mod page;
+mod ports;
+mod rdap;
+mod shodan;
+mod subdomains;
+mod subfinder;
+mod takeover;
 mod thirdparty;
+mod tls;
+mod wellknown;
 
 /// Every scanner, in name order. Add one line here per new scanner module.
 pub fn all() -> Vec<Box<dyn Scanner>> {
     let mut v: Vec<Box<dyn Scanner>> = vec![
+        Box::new(api::Api),
+        Box::new(archive::Archive),
+        Box::new(blocklist::Blocklist),
+        Box::new(buckets::Buckets),
+        Box::new(cors::Cors),
+        Box::new(ct::Ct),
+        Box::new(dns::Dns),
+        Box::new(email::Email),
+        Box::new(exposure::Exposure),
+        Box::new(fingerprint::Fingerprint),
+        Box::new(gitleaks::Gitleaks),
         Box::new(headers::Headers),
+        Box::new(httpconf::HttpConf),
+        Box::new(httpx::Httpx),
         Box::new(js::Js),
         Box::new(jsleaks::JsLeaks),
         Box::new(jslibs::JsLibs),
         Box::new(jslint::JsLint),
         Box::new(jssecrets::JsSecrets),
+        Box::new(leaks::Leaks),
+        Box::new(lookalike::Lookalike),
+        Box::new(nuclei::Nuclei),
+        Box::new(page::Page),
+        Box::new(ports::Ports),
+        Box::new(rdap::Rdap),
+        Box::new(shodan::Shodan),
+        Box::new(subdomains::Subdomains),
+        Box::new(subfinder::Subfinder),
+        Box::new(takeover::Takeover),
         Box::new(thirdparty::ThirdParty),
+        Box::new(tls::Tls),
+        Box::new(wellknown::WellKnown),
     ];
     v.sort_by_key(|s| s.name());
     v

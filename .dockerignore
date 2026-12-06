@@ -1,0 +1,6 @@
+target
+bin
+state
+q.toml
+.env
+.git
