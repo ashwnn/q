@@ -1,4 +1,4 @@
-//! Helpers shared by the passive OSINT scanners (archive, api, buckets, leaks, page, rdap):
+//! Helpers shared by the passive OSINT scanners (archive, api, buckets, leaks, page):
 //! URL handling, a tolerant HTML tag reader, evidence sanitizing and third-party source requests.
 use super::Context;
 use crate::http::{Request, Response};

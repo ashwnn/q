@@ -1,6 +1,6 @@
 # Passive OSINT and change detection
 
-Six scanners: `page`, `archive`, `api`, `buckets`, `rdap`, `leaks`. All use GET only, bound
+Five scanners: `page`, `archive`, `api`, `buckets`, `leaks` (`rdap` is documented in [domain.md](domain.md)). All use GET only, bound
 their request count and response size, and send nothing but the target's name to third
 parties. Shared helpers live in `src/scanners/osint.rs`.
 
@@ -101,23 +101,6 @@ registrable label, the hostname, and those with a short suffix list. Each is che
 | `names` | `[]` | Exact bucket names you own |
 
 A guessed name that exists may belong to someone else. Confirm ownership before acting.
-
-## rdap
-
-Registration data for the registrable domain.
-
-| Key | Severity | Meaning |
-| --- | --- | --- |
-| `registration` | info | Registrar, nameservers, DNSSEC |
-| `no-transfer-lock` | low | `clientTransferProhibited` is absent |
-| `status:<status>` | high | Hold, pending-delete or redemption status |
-| `expiry` | low `<90d`, medium `<30d`, high `<7d`, critical `expired` | Expiry bucket; absent when further out |
-| `not-found` | info | The RDAP server has no record (TLD not covered) |
-
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `domain` | registrable domain of the target | Domain to look up |
-| `server` | `https://rdap.org` | RDAP base URL |
 
 ## leaks
 
