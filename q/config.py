@@ -36,6 +36,7 @@ class Config:
     user_agent: str = "q-monitor/1 (+authorized security monitoring)"
     min_severity: str = "info"
     scanner_options: dict = field(default_factory=dict)
+    ignore: set[str] = field(default_factory=set)  # finding ids or 'scanner:key' accepted as known
 
     def opt(self, scanner: str, target: Target, name: str, default=None):
         t = target.options.get(scanner, {})
@@ -65,4 +66,5 @@ def load(path: Path) -> Config:
         user_agent=s.get("user_agent", Config.user_agent),
         min_severity=s.get("min_severity", "info"),
         scanner_options=data.get("scanner", {}),
+        ignore=set(s.get("ignore", [])),
     )

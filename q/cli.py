@@ -38,7 +38,8 @@ def cmd_scan(args) -> int:
             new[fid] = f
     d = qdiff.compute(old, new, skipped)
     floor = SEVERITIES.index(args.min_severity or cfg.min_severity)
-    keep = lambda f: SEVERITIES.index(f.severity) >= floor
+    keep = lambda f: (SEVERITIES.index(f.severity) >= floor and f.id not in cfg.ignore
+                      and f"{f.scanner}:{f.key}" not in cfg.ignore)
     shown = qdiff.Diff([f for f in d.new if keep(f)], [f for f in d.resolved if keep(f)],
                        [p for p in d.changed if keep(p[1]) or keep(p[0])], d.unchanged)
     md = qdiff.render_md(shown, errors, first)

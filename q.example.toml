@@ -2,6 +2,7 @@
 [settings]
 # disabled = ["shodan"]
 # min_severity = "low"     # hide info-level noise from the diff
+# ignore = ["headers:missing:permissions-policy", "cfa55d32760f"]  # accepted findings: 'scanner:key' or id
 # concurrency = 8
 # timeout = 15
 
