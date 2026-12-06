@@ -1,13 +1,15 @@
 # Copy to q.toml. Only list targets you own or are authorized to test.
 [settings]
-# disabled = ["shodan"]
-# min_severity = "low"     # hide info-level noise from the diff
+# disabled = ["shodan"]            # scanners to turn off everywhere
+# min_severity = "low"             # hide info-level changes from the diff
+# ignore = ["headers:missing:permissions-policy", "cfa55d32760f"]  # accepted findings: "scanner:key" or id
 # concurrency = 8
-# timeout = 15
+# timeout = 15                     # seconds per request
+# state_dir = "state"
 
 [[targets]]
 url = "https://example.com"
 # name = "prod"
-# scanners = ["headers", "dns"]   # default: all
+# scanners = ["headers"]           # default: every scanner
 
-# Per-scanner options: [scanner.<name>], overridable per target under [targets.options.<name>]
+# Scanner options go in [scanner.<name>]; override per target in [targets.options.<name>].
